@@ -12,6 +12,11 @@ on:
         description: Commit SHA to deploy
         required: true
         type: string
+      rollback_drill:
+        description: After deploying, roll back to the previous release to prove rollback works
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -88,6 +93,7 @@ jobs:
               "docker login ghcr.io --username '${GITHUB_ACTOR}' --password-stdin"
 
       - name: Deploy over SSH
+        id: deploy
         run: |
           set -euo pipefail
           ssh -i ~/.ssh/banklite_deploy \
@@ -102,6 +108,8 @@ jobs:
           unset DB_MIGRATION_CONNECTION_STRING
 
           test -f .env
+          ./backup-postgres.sh
+          if [ -f deploy/current-release.txt ]; then cp deploy/current-release.txt deploy/previous-release.txt; fi
           cp .env .env.previous
           chmod 600 .env.previous
 
@@ -136,3 +144,37 @@ jobs:
             exposed_status="$(curl --silent --show-error --location --output /dev/null --write-out '%{http_code}' "https://banklite.ca/${internal_file}")"
             test "${exposed_status}" = "404"
           done
+
+      - name: Rollback drill
+        if: github.event_name == 'workflow_dispatch' && inputs.rollback_drill
+        run: |
+          echo "Rollback drill requested: failing on purpose so the rollback steps run." >&2
+          exit 1
+
+      - name: Roll back to the previous release
+        id: rollback
+        if: failure() && steps.deploy.outcome == 'success'
+        run: |
+          set -euo pipefail
+          ssh -i ~/.ssh/banklite_deploy \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile=~/.ssh/known_hosts \
+            "${VPS_USER}@${VPS_HOST}" "VPS_APP_PATH='${VPS_APP_PATH}' bash -s" <<'REMOTE'
+          set -euo pipefail
+          cd "${VPS_APP_PATH}"
+          test -f .env.previous
+          cp .env .env.failed
+          cp .env.previous .env
+          chmod 600 .env .env.failed
+          docker compose -f compose.yml -f compose.production.yml up -d api frontend
+          docker compose -f compose.yml -f compose.production.yml ps
+          if [ -f deploy/previous-release.txt ]; then cp deploy/previous-release.txt deploy/current-release.txt; fi
+          printf 'rolled_back_at_utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> deploy/current-release.txt
+          REMOTE
+
+      - name: Smoke test after rollback
+        if: failure() && steps.rollback.outcome == 'success'
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location https://banklite.ca/health | grep -F '"Healthy"'
+          curl --fail --silent --show-error --location https://banklite.ca | grep -F 'lp-page'
