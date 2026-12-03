@@ -922,7 +922,7 @@ button:active {
 
 .no-transactions {
   text-align: center;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   padding: 2rem 0;
 }
 
